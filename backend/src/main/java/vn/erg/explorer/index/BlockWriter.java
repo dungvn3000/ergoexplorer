@@ -876,18 +876,19 @@ public class BlockWriter {
                         + " SELECT script_id, -SUM(value), -COUNT(*) FROM box WHERE block_height = ? GROUP BY script_id"
                         + " ON DUPLICATE KEY UPDATE address_balance.nano_erg = address_balance.nano_erg + VALUES(nano_erg),"
                         + " address_balance.box_count = address_balance.box_count + VALUES(box_count)", height);
-                exec(c, "INSERT INTO token_holder (token_id, script_id, amount)"
-                        + " SELECT ba.token_id, b.script_id, -SUM(ba.amount) FROM box b JOIN box_asset ba ON ba.box_gix = b.gix"
-                        + " WHERE b.block_height = ? GROUP BY ba.token_id, b.script_id"
-                        + " ON DUPLICATE KEY UPDATE token_holder.amount = token_holder.amount + VALUES(amount)", height);
                 exec(c, "INSERT INTO address_balance (script_id, nano_erg, box_count)"
                         + " SELECT b.script_id, SUM(b.value), COUNT(*) FROM box_spent s JOIN box b ON b.gix = s.box_gix WHERE s.height = ? GROUP BY b.script_id"
                         + " ON DUPLICATE KEY UPDATE address_balance.nano_erg = address_balance.nano_erg + VALUES(nano_erg),"
                         + " address_balance.box_count = address_balance.box_count + VALUES(box_count)", height);
+                // Tokens: outputs and spends netted in one statement. A supply near 2^63 that moves several times inside the
+                // block makes either sum alone overflow BIGINT (block 1927148); the net change always fits.
                 exec(c, "INSERT INTO token_holder (token_id, script_id, amount)"
-                        + " SELECT ba.token_id, b.script_id, SUM(ba.amount) FROM box_spent s JOIN box b ON b.gix = s.box_gix"
-                        + " JOIN box_asset ba ON ba.box_gix = b.gix WHERE s.height = ? GROUP BY ba.token_id, b.script_id"
-                        + " ON DUPLICATE KEY UPDATE token_holder.amount = token_holder.amount + VALUES(amount)", height);
+                        + " SELECT d.token_id, d.script_id, SUM(d.delta) FROM ("
+                        + "SELECT ba.token_id, b.script_id, -ba.amount AS delta FROM box b JOIN box_asset ba ON ba.box_gix = b.gix WHERE b.block_height = ?"
+                        + " UNION ALL SELECT ba.token_id, b.script_id, ba.amount FROM box_spent s JOIN box b ON b.gix = s.box_gix"
+                        + " JOIN box_asset ba ON ba.box_gix = b.gix WHERE s.height = ?) d"
+                        + " GROUP BY d.token_id, d.script_id HAVING SUM(d.delta) <> 0"
+                        + " ON DUPLICATE KEY UPDATE token_holder.amount = token_holder.amount + VALUES(amount)", height, height);
                 String[] cols = {"blocks", "txs", "fees", "size", "difficulty_sum", "emission", "reemitted", "boxes_created", "boxes_spent", "token_transfers", "tokens_minted"};
                 StringBuilder odku = new StringBuilder();
                 for (String col : cols) {
@@ -947,9 +948,11 @@ public class BlockWriter {
         }
     }
 
-    private static void exec(Connection c, String sql, long param) throws SQLException {
+    private static void exec(Connection c, String sql, long... params) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setLong(1, param);
+            for (int i = 0; i < params.length; i++) {
+                ps.setLong(i + 1, params[i]);
+            }
             ps.executeUpdate();
         }
     }
